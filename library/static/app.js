@@ -1,0 +1,273 @@
+const $ = (s, root = document) => root.querySelector(s);
+const dialog = $('#dialog'), filters = $('#filters'), photo = $('#photo');
+const kiosk = new URLSearchParams(location.search).has('kiosk');
+document.body.classList.toggle('kiosk', kiosk);
+const STATUS = {unread: 'Не читали', want: 'Хочу прочитать', reading: 'Читаю', read: 'Прочитано', abandoned: 'Брошено'};
+const CONFIDENCE = {high: 'высокая', medium: 'средняя', low: 'низкая, мало данных'};
+const SOURCES = {dnb: 'DNB', k10plus: 'K10plus', openlibrary: 'Open Library', fantlab: 'FantLab'};
+const languages = new Intl.DisplayNames('ru', {type: 'language'});
+const languageName = code => { try { return languages.of(code); } catch { return code; } };
+let facets = {languages: [], owners: [], shelves: [], people: []}, request = 0;
+let generation = 0; // changes whenever the dialog does, so that a late reply cannot replace newer work
+let busy = false;   // a save is in flight: the dialog must stay
+const remembered = key => localStorage.getItem('library.' + key) || '';
+
+// Text always goes through textContent: records come from outside catalogues.
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else if (k in node && k !== 'list') node[k] = v;
+    else node.setAttribute(k, v);
+  }
+  node.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false && c !== ''));
+  return node;
+}
+
+async function api(path, method = 'GET', body) {
+  const options = {method, headers: {'X-Library': '1'}, signal: AbortSignal.timeout(40000)};
+  if (body instanceof Blob) options.body = body;
+  else if (body) { options.body = JSON.stringify(body); options.headers['Content-Type'] = 'application/json'; }
+  let response;
+  try { response = await fetch('/api/' + path, options); }
+  catch { throw new Error('Нет связи с библиотекой. Проверьте, что Мак не спит.'); }
+  if (response.status === 204) return null;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const d = data.detail;
+    throw Object.assign(new Error(typeof d === 'string' ? d : d?.message || 'Проверьте заполненные поля'), {id: d?.id});
+  }
+  return data;
+}
+
+function say(text = '', error = false) {
+  $('#message').textContent = text;
+  $('#message').classList.toggle('error', error);
+}
+
+function cover(book) {
+  const hue = [...book.title].reduce((h, c) => (h * 31 + c.codePointAt(0)) % 360, 7);
+  const box = el('div', {className: 'cover'}, book.has_cover
+    ? el('img', {src: `/api/books/${book.id}/cover`, alt: '', loading: 'lazy'})
+    : el('span', {}, book.title));
+  box.style.setProperty('--hue', hue);
+  return box;
+}
+
+async function load() {
+  const mine = ++request;
+  try {
+    const query = new URLSearchParams([...new FormData(filters)].filter(([, v]) => v));
+    const [books, f] = await Promise.all([api('books?' + query), api('facets')]);
+    if (mine !== request) return;
+    facets = f;
+    $('#count').textContent = f.total || '';
+    fill('language', 'Все языки', f.languages.map(c => [c, languageName(c)]));
+    fill('owner', 'Чьи угодно', f.owners.map(o => [o, o]));
+    fill('shelf', 'Все полки', f.shelves.map(o => [o, o]));
+    fill('status', 'Любой статус', Object.entries(STATUS));
+    $('#books').replaceChildren(...(books.length ? books.map(b =>
+      el('button', {className: 'book', type: 'button', onclick: () => show(b)}, cover(b),
+        el('strong', {}, b.title), el('span', {className: 'meta'}, b.authors.join(', ')))) :
+      [el('p', {className: 'empty'}, f.total ? 'Ничего не нашлось. Измените поиск или фильтры.'
+        : 'Каталог пуст. Снимите штрихкод на обложке первой книги.')]));
+    if ($('#message').classList.contains('error')) say();
+  } catch (error) { if (mine === request) say(error.message, true); }
+}
+
+function fill(name, all, options) {
+  const select = filters.elements[name], value = select.value;
+  select.replaceChildren(new Option(all, ''), ...options.map(([v, t]) => new Option(t, v)));
+  select.value = value;
+  if (select.selectedIndex < 0) select.value = '';
+  select.hidden = !options.length;
+}
+
+dialog.addEventListener('close', () => { generation++; });
+dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+
+function open(title, ...content) {
+  generation++;
+  dialog.replaceChildren(el('div', {className: 'top'}, el('h2', {}, title),
+    el('button', {type: 'button', onclick: () => { if (!busy) dialog.close(); }}, 'Закрыть')), ...content.filter(Boolean));
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+}
+
+function field(label, name, value = '', props = {}, wide = false) {
+  const {options, area, suggestions, ...rest} = props;
+  let input;
+  if (options) {
+    input = el('select', {name}, options.map(([v, t]) => new Option(t, v)));
+    input.value = value ?? '';
+  } else input = el(area ? 'textarea' : 'input', {name, value: value ?? '', ...(area ? {rows: 4} : {}), ...rest});
+  const list = suggestions?.length ? el('datalist', {id: 'list-' + name}, suggestions.map(s => new Option(s, s))) : null;
+  if (list) input.setAttribute('list', list.id);
+  return el('label', {className: wide ? 'wide' : ''}, label, input, list);
+}
+
+function form(fields, submitLabel, save, extra, cancellable = false) {
+  const error = el('p', {className: 'wide danger', role: 'alert'});
+  const button = el('button', {className: 'primary'}, submitLabel);
+  return el('form', {className: 'fields', onsubmit: async event => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.target));
+    if (busy) return;
+    busy = !cancellable; button.disabled = true; error.textContent = '';
+    try { await save(values); }
+    catch (e) { error.textContent = e.message; }
+    finally { if (!cancellable) busy = false; button.disabled = false; }
+  }}, fields, error, el('div', {className: 'actions'}, button, extra));
+}
+
+const int = v => v ? Number(v) : null;
+const bookFields = b => [
+  field('Название', 'title', b.title, {required: true, maxLength: 500}, true),
+  field('Авторы, через точку с запятой', 'authors', (b.authors || []).join('; '), {}, true),
+  field('Язык, код (ru, de, en)', 'language', b.language, {maxLength: 10, autocapitalize: 'none'}),
+  field('Год', 'year', b.year, {type: 'number', min: 1400, max: 2100}),
+  field('Издательство', 'publisher', b.publisher),
+  field('Страниц', 'pages', b.pages, {type: 'number', min: 1}),
+  field('Описание', 'description', b.description, {area: true}, true)];
+const bookValues = v => ({title: v.title, authors: v.authors.split(';').map(a => a.trim()).filter(Boolean),
+  language: v.language.trim().toLowerCase(), publisher: v.publisher, year: int(v.year), pages: int(v.pages),
+  description: v.description});
+const copyFields = (c = {}) => [
+  field('Чья', 'owner', c.owner, {suggestions: facets.owners, maxLength: 60}),
+  field('Полка', 'shelf', c.shelf, {suggestions: facets.shelves, maxLength: 60})];
+const lastCopy = () => ({owner: remembered('owner'), shelf: remembered('shelf')});
+const copyValues = (v, note = '') => {
+  for (const k of ['owner', 'shelf']) localStorage.setItem('library.' + k, v[k].trim());
+  return {owner: v.owner, shelf: v.shelf, note};
+};
+
+function addForm(isbn, book = {}, sources = {}) {
+  const found = Object.entries(sources).filter(([, s]) => s === 'found').map(([n]) => SOURCES[n]);
+  const failed = Object.entries(sources).filter(([, s]) => s === 'error').map(([n]) => SOURCES[n]);
+  const hint = !isbn ? 'Для книг без ISBN или без штрихкода.' :
+    [found.length ? `Найдено: ${found.join(', ')}. Проверьте данные.` : 'В каталогах этой книги нет. Заполните карточку сами.',
+      failed.length && `Не ответили: ${failed.join(', ')}.`].filter(Boolean).join(' ');
+  open(isbn ? 'Новая книга' : 'Добавить вручную', el('p', {className: 'meta'}, isbn && `ISBN ${isbn}. `, hint),
+    !isbn && form([field('Есть ISBN? Найдём данные', 'isbn', '', {inputMode: 'text', required: true}, true)],
+      'Найти по ISBN', v => lookup(v.isbn), null, true),
+    form([...bookFields(book), ...copyFields(lastCopy())], 'Сохранить', async v => {
+      try { await api('books', 'POST', {isbn, book: bookValues(v), copy: copyValues(v)}); }
+      catch (e) { if (e.id) return show(await api('books/' + e.id), e.message); throw e; }
+      dialog.close(); say(`Добавлено: ${v.title}`); await load();
+    }));
+}
+
+async function lookup(isbn) {
+  const mine = generation;
+  const result = await api('lookup/' + encodeURIComponent(isbn));
+  if (mine !== generation) return;
+  if (result.existing) show(result.existing, 'Эта книга уже есть в каталоге.');
+  else addForm(result.isbn, result.book, result.sources);
+}
+
+photo.addEventListener('change', async () => {
+  const file = photo.files[0];
+  if (!file) return;
+  photo.value = '';
+  const mine = ++generation;
+  say('Читаю штрихкод…');
+  try {
+    const {isbns} = await api('scan', 'POST', file);
+    if (mine !== generation) return;
+    if (!isbns.length) {
+      say('Штрихкод не прочитался. Снимите ближе и без бликов или введите ISBN вручную.', true);
+    } else if (isbns.length > 1) {
+      say();
+      open('На фото несколько книг', el('p', {}, 'Какую добавить?'),
+        el('div', {className: 'actions'}, isbns.map(i => el('button', {type: 'button', onclick: () => find(i)}, i))));
+    } else await find(isbns[0]);
+  } catch (error) { if (mine === generation) say(error.message, true); }
+
+});
+
+async function find(isbn) {
+  const mine = generation;
+  say(`ISBN ${isbn}: ищу в каталогах…`);
+  try { await lookup(isbn); say(); }
+  catch (error) { if (mine === generation) { dialog.close(); say(error.message, true); } else say(); }
+}
+
+function show(book, notice) {
+  const refresh = async updated => { show(updated); await load(); };
+  const facts = [languageName(book.language || '') , book.publisher, book.year, book.pages && `${book.pages} с.`]
+    .filter(Boolean).join(' · ');
+  const r = book.review;
+  open(book.title, notice && el('p', {role: 'status'}, notice),
+    el('div', {className: 'detail'}, cover(book), el('div', {},
+      el('p', {}, book.authors.join(', ') || 'Автор не указан'), el('p', {className: 'meta'}, facts),
+      book.isbn && el('p', {className: 'meta'}, 'ISBN ' + book.isbn),
+      book.reading.map(x => el('p', {}, `${x.person}: ${STATUS[x.status].toLowerCase()}`,
+        x.rating && `, оценка ${x.rating} из 5`, x.recall && `, помню на ${x.recall} из 5`,
+        x.note && el('span', {className: 'prose meta'}, '\n' + x.note))))),
+    el('h3', {}, 'Обзор'),
+    r ? el('div', {}, el('p', {className: 'prose'}, r.summary),
+      el('div', {className: 'tags'}, r.themes.map(t => el('span', {}, t))),
+      el('p', {className: 'meta'}, `Уверенность: ${CONFIDENCE[r.confidence]}. Автор: ${r.author}. `,
+        r.sources.length && `Источники: ${r.sources.join('; ')}`)) :
+      el('p', {className: 'meta'}, 'Пока нет. Попросите агента разобрать очередь обзоров.'),
+    book.description && el('h3', {}, 'Описание'), book.description && el('p', {className: 'prose'}, book.description),
+    el('h3', {}, 'Экземпляры'),
+    ...book.copies.map(c => el('div', {className: 'copy'},
+      el('span', {}, [c.owner || 'Владелец не указан', c.shelf || 'полка не указана'].join(' · ')),
+      el('button', {type: 'button', className: 'edit', onclick: () => open('Экземпляр',
+        form(copyFields(c), 'Сохранить', async v => {
+          await api('copies/' + c.id, 'PUT', {owner: v.owner, shelf: v.shelf, note: c.note});
+          await refresh(await api('books/' + book.id));
+        }, book.copies.length > 1 && el('button', {type: 'button', className: 'danger', onclick: async () => {
+          try { await api('copies/' + c.id, 'DELETE'); await refresh(await api('books/' + book.id)); }
+          catch (e) { dialog.close(); say(e.message, true); }
+        }}, 'Удалить экземпляр')))}, 'Изменить'))),
+    el('div', {className: 'actions edit', style: 'margin-top:20px'},
+      el('button', {type: 'button', className: 'primary', onclick: () => readingForm(book, refresh)}, 'Отметить чтение'),
+      el('button', {type: 'button', onclick: () => open('Ещё один экземпляр', form(copyFields(lastCopy()), 'Добавить',
+        async v => refresh(await api(`books/${book.id}/copies`, 'POST', copyValues(v)))))}, 'Есть второй экземпляр'),
+      el('button', {type: 'button', onclick: () => open('Изменить книгу', form(bookFields(book), 'Сохранить',
+        async v => refresh(await api('books/' + book.id, 'PUT', {...bookValues(v), revision: book.revision}))))}, 'Изменить'),
+      el('button', {type: 'button', className: 'danger', onclick: () => open(`Удалить «${book.title}»?`,
+        el('p', {}, 'Удалятся карточка, обзор и отметки о чтении. Отменить нельзя.'),
+        el('div', {className: 'actions'}, el('button', {type: 'button', className: 'danger', onclick: async () => {
+          try { await api('books/' + book.id, 'DELETE'); dialog.close(); say('Книга удалена'); await load(); }
+          catch (e) { dialog.close(); say(e.message, true); }
+        }}, 'Удалить книгу'), el('button', {type: 'button', onclick: () => show(book)}, 'Оставить')))}, 'Удалить')));
+}
+
+function readingForm(book, refresh) {
+  const name = remembered('person') || facets.people[0] || '';
+  const recordOf = person => book.reading.find(x => x.person === person.trim()) || {};
+  const now = recordOf(name);
+  const scale = [['', 'Не указано'], ...[1, 2, 3, 4, 5].map(n => [String(n), String(n)])];
+  const node = form([
+    field('Кто', 'person', name, {required: true, suggestions: facets.people, maxLength: 60}),
+    field('Статус', 'status', now.status || 'read', {options: Object.entries(STATUS).filter(([k]) => k !== 'unread')}),
+    field('Оценка, 1–5', 'rating', now.rating, {options: scale}),
+    field('Насколько помню, 1–5', 'recall', now.recall, {options: scale}),
+    field('Заметка', 'note', now.note, {area: true}, true),
+    field('Заметка в Literature (название)', 'vault_note', now.vault_note, {}, true)], 'Сохранить', async v => {
+    localStorage.setItem('library.person', v.person.trim());
+    await refresh(await api(`books/${book.id}/reading`, 'PUT', {...v, rating: int(v.rating), recall: int(v.recall),
+      revision: recordOf(v.person).revision || 0}));
+  });
+  // Each reader has a separate record: show theirs, never carry over somebody else's.
+  let shown = name;
+  node.elements.person.addEventListener('input', event => {
+    const person = event.target.value.trim(), record = recordOf(person);
+    if (person === shown || (!record.person && !recordOf(shown).person)) { shown = person; return; }
+    shown = person;
+    for (const k of ['status', 'rating', 'recall', 'note', 'vault_note']) {
+      node.elements[k].value = record[k] ?? (k === 'status' ? 'read' : '');
+    }
+  });
+  open('Отметить чтение', node);
+}
+
+$('#manual').addEventListener('click', () => addForm(null));
+filters.addEventListener('submit', e => e.preventDefault());
+let timer;
+filters.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(load, 200); });
+if (kiosk) setInterval(() => { if (!dialog.open) load(); }, 60000);
+load();

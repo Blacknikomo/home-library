@@ -1,0 +1,241 @@
+import io
+
+import httpx
+import pytest
+import zxingcpp
+from fastapi.testclient import TestClient
+from PIL import Image, ImageFilter
+
+from library import isbn, scan, sources
+from library.app import create_app
+from library.store import Store
+
+RU, EN, DE = "9785170878857", "9780141439518", "9783150000014"
+H = {"X-Library": "1"}
+MARC = """<r xmlns="http://www.loc.gov/MARC21/slim"><record>
+<controlfield tag="008">230321s2016    ru |||||      00| ||rus c</controlfield>
+<datafield tag="020"><subfield code="a">{isbn}</subfield></datafield>
+<datafield tag="100"><subfield code="a">Goethe, Johann Wolfgang \x98von\x9c</subfield></datafield>
+<datafield tag="245"><subfield code="a">Idiot</subfield></datafield>
+<datafield tag="264"><subfield code="b">AST</subfield><subfield code="c">[2016]</subfield></datafield>
+<datafield tag="300"><subfield code="a">636 Seiten</subfield></datafield>{more}</record></r>"""
+
+
+def barcode(text=EN):
+    image = Image.fromarray(zxingcpp.write_barcode(zxingcpp.BarcodeFormat.EAN13, text, width=500, height=250))
+    page = Image.new("L", (1400, 1000), 200)
+    page.paste(image.convert("L"), (300, 300))
+    return page
+
+
+def data(image, kind="JPEG"):
+    out = io.BytesIO()
+    image.save(out, kind)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("978-0-14-143951-8", EN), ("0141439513", EN), ("ISBN 0-8044-2957-X", "9780804429573"),
+    ("ISBN-13: 978 0141439518", EN), ("9780141439519", None), ("4006381333931", None), ("", None),
+    ("٩٧٨٠١٤١٤٣٩٥١٨", None)])
+def test_isbn(text, expected):
+    assert isbn.normalize(text) == expected
+
+
+@pytest.mark.parametrize("change", [
+    lambda i: i, lambda i: i.rotate(8, expand=True, fillcolor=200), lambda i: i.rotate(90, expand=True),
+    lambda i: i.filter(ImageFilter.GaussianBlur(1.2)), lambda i: i.point(lambda p: 90 + p // 5)])
+def test_scan(change):
+    assert scan.read_isbns(data(change(barcode()))) == [EN]
+
+
+def test_scan_formats_and_failures():
+    assert scan.read_isbns(data(barcode(), "HEIF")) == [EN]
+    assert scan.read_isbns(data(Image.new("L", (800, 600), 255))) == []
+    two = Image.new("L", (1400, 2000), 200)
+    two.paste(barcode(EN), (0, 0))
+    two.paste(barcode(DE), (0, 1000))
+    assert set(scan.read_isbns(data(two))) == {EN, DE}
+    with pytest.raises(scan.BadImage):
+        scan.read_isbns(b"not a photo")
+    with pytest.raises(scan.BadImage):
+        scan.read_isbns(data(barcode())[:3000])
+
+
+def test_marc():
+    book = sources.parse_marc(MARC.format(isbn=RU, more=""), RU)
+    assert book == dict(title="Idiot", authors=["Johann Wolfgang von Goethe"], language="ru",
+                        publisher="AST", year=2016, pages=636)
+    original = '<datafield tag="880"><subfield code="6">245-01</subfield><subfield code="a">Идиот</subfield></datafield>'
+    assert sources.parse_marc(MARC.format(isbn=RU, more=original), RU)["title"] == "Идиот"
+    assert sources.parse_marc(MARC.format(isbn=EN, more=""), RU) == {}
+    cancelled = f'<datafield tag="020"><subfield code="z">{RU}</subfield></datafield>'
+    assert sources.parse_marc(MARC.format(isbn=EN, more=cancelled), RU) == {}
+
+
+def test_merge_prefers_cyrillic():
+    book, origin = sources.merge(RU, [("openlibrary", {"title": "Idiot", "pages": 5}), ("k10plus", {"title": "Идиот"})])
+    assert (book["title"], origin["title"], book["pages"], book["language"]) == ("Идиот", "k10plus", 5, "ru")
+
+
+def test_source_order():
+    assert [[n for n, _ in sources.route(i)][0] for i in (RU, DE, EN)] == ["fantlab", "dnb", "openlibrary"]
+
+
+def test_cover_hosts():
+    assert sources.cover_allowed("https://ia800.us.archive.org/x.jpg")
+    for url in ("http://127.0.0.1/", "https://evilfantlab.ru/", "https://fantlab.ru@localhost/", "file:///etc/passwd"):
+        assert not sources.cover_allowed(url)
+
+
+def remote(request):
+    host = request.url.host
+    if host == "openlibrary.org":
+        code = request.url.params["bibkeys"][5:]
+        return httpx.Response(200, json={} if code == DE else {f"ISBN:{code}": {
+            "title": "Pride and Prejudice", "authors": [{"name": "Jane Austen"}], "publish_date": "2003",
+            "cover": {"large": "https://covers.openlibrary.org/b/1.jpg"}}})
+    if host == "covers.openlibrary.org":
+        return httpx.Response(302, headers={"location": "https://ia1.archive.org/c.jpg"})
+    if host == "ia1.archive.org":
+        return httpx.Response(200, content=data(Image.new("RGB", (300, 450), "red")))
+    if host == "services.dnb.de":
+        return httpx.Response(500)
+    return httpx.Response(200, content=b"<empty/>")
+
+
+@pytest.fixture
+def client(tmp_path):
+    app = create_app(tmp_path, "192.168.7.0/24", ["my-mac.local"],
+                     lambda: httpx.AsyncClient(transport=httpx.MockTransport(remote)))
+    with TestClient(app, base_url="http://my-mac.local:3001", client=("192.168.7.5", 5), headers=H) as c:
+        yield c
+
+
+def add(client, title="Книга", code=None, copy=None, **book):
+    return client.post("/api/books", json={"isbn": code, "book": {"title": title, **book}, "copy": copy or {}})
+
+
+def test_scan_to_catalogue(client):
+    assert client.post("/api/scan", content=data(barcode())).json() == {"isbns": [EN]}
+    found = client.get(f"/api/lookup/{EN}").json()
+    assert found["sources"] == {"dnb": "error", "k10plus": "missing", "openlibrary": "found"}
+    assert found["book"]["title"] == "Pride and Prejudice"
+
+
+def test_cover_and_provenance(client):
+    # FantLab replies with garbage here: a failed source must not lose the cover.
+    found = client.get(f"/api/lookup/{RU}").json()["book"]
+    saved = add(client, found["title"], RU, authors=found["authors"], year=1999).json()
+    assert saved["provenance"] == {"title": "openlibrary", "authors": "openlibrary", "year": "manual", "cover": "openlibrary"}
+    assert saved["has_cover"] and client.get(f"/api/books/{saved['id']}/cover").content[:2] == b"\xff\xd8"
+
+
+def test_no_duplicates(client):
+    first = add(client, code=EN).json()
+    again = add(client, code="0141439513")
+    assert again.status_code == 409 and again.json()["detail"]["id"] == first["id"]
+    assert client.get("/api/lookup/0141439513").json()["existing"]["id"] == first["id"]
+    book = client.post(f"/api/books/{first['id']}/copies", json={"owner": "A", "shelf": "1"}).json()
+    one, two = (c["id"] for c in book["copies"])
+    assert client.delete(f"/api/copies/{one}").status_code == 204
+    assert client.delete(f"/api/copies/{two}").status_code == 409
+
+
+def test_search_and_filters(client):
+    add(client, "Ёлка и старые книги", language="ru", copy={"owner": "A", "shelf": "зал"})
+    add(client, "Über die Bücher", language="de", copy={"owner": "B"})
+    add(client, "Чайка", authors=["Фёдор Достоевский"])
+    for q, n in (("книга", 1), ("елка", 1), ("bucher", 1), ("СТАРАЯ", 1), ("чайки", 1), ("достоевского", 1), ("100%", 0), ("", 3)):
+        assert len(client.get("/api/books", params={"q": q}).json()) == n, q
+    assert [b["language"] for b in client.get("/api/books?owner=B").json()] == ["de"]
+    assert len(client.get("/api/books?status=unread").json()) == 3
+
+
+def test_reading_and_review(client):
+    book = add(client).json()
+    url = f"/api/books/{book['id']}"
+    assert client.put(url + "/reading", json={"person": "A", "status": "read", "rating": 6}).status_code == 422
+    client.put(url + "/reading", json={"person": "A", "status": "read", "rating": 4, "recall": 1})
+    client.put(url + "/reading", json={"person": "A", "status": "reading", "rating": 5, "revision": 1})
+    review = {"summary": "Достаточно длинный обзор.", "themes": ["космос"], "sources": [], "confidence": "high", "author": "m"}
+    assert client.put(url + "/review", json=review).status_code == 422
+    assert client.put(url + "/review", json={**review, "confidence": "low"}).status_code == 200
+    saved = client.get(url).json()
+    assert [r["rating"] for r in saved["reading"]] == [5] and saved["review"]["confidence"] == "low"
+    assert len(client.get("/api/books?q=космоса").json()) == 1
+    assert client.get("/api/books?reviewed=false").json() == []
+    edited = client.put(url, json={"title": "Новая", "revision": 1}).json()
+    assert edited["provenance"]["title"] == "manual" and edited["review"]
+    assert client.delete(url).status_code == 204 and client.get(url).status_code == 404
+
+
+def test_stale_edits_are_refused(client):
+    book = add(client).json()
+    url = f"/api/books/{book['id']}"
+    assert client.put(url, json={"title": "Один", "revision": 1}).json()["revision"] == 2
+    assert client.put(url, json={"title": "Два", "revision": 1}).status_code == 409
+    reading = {"person": "A", "status": "read"}
+    assert client.put(url + "/reading", json=reading).status_code == 200
+    assert client.put(url + "/reading", json=reading).status_code == 409
+    review = {"summary": "Достаточно длинный обзор.", "sources": ["https://a.example/1"], "confidence": "high", "author": "m"}
+    assert client.put(url + "/review", json={**review, "sources": [" "]}).status_code == 422
+    assert [client.put(url + "/review", json=r).status_code for r in
+            (review, review, {**review, "replace": True})] == [200, 409, 200]
+    assert client.get(url).json()["title"] == "Один"
+
+
+def test_ids_are_never_reused(client):
+    old = add(client, "Старая").json()
+    client.delete(f"/api/books/{old['id']}")
+    new = add(client, "Новая").json()
+    assert new["id"] != old["id"] and new["copies"][0]["id"] != old["copies"][0]["id"]
+    client.app.state.store.set_cover(old["id"], b"x", "late")
+    assert client.delete(f"/api/books/{old['id']}").status_code == 404
+    assert not client.get(f"/api/books/{new['id']}").json()["has_cover"]
+
+
+def test_filters_match_one_copy(client):
+    book = add(client, copy={"owner": "A", "shelf": "1"}).json()
+    client.post(f"/api/books/{book['id']}/copies", json={"owner": "B", "shelf": "2"})
+    assert client.get("/api/books?owner=A&shelf=2").json() == []
+    assert len(client.get("/api/books?owner=B&shelf=2").json()) == 1
+
+
+def test_bad_cover_does_not_fail_saving(client, monkeypatch):
+    real = sources.merge
+    def merge(*args):
+        book, origin = real(*args)
+        return {**book, "cover_url": "https://[bad"}, {**origin, "cover_url": "x"}
+    monkeypatch.setattr(sources, "merge", merge)
+    client.get(f"/api/lookup/{RU}")
+    saved = add(client, code=RU)
+    assert saved.status_code == 201 and not saved.json()["has_cover"]
+
+
+def test_access(client, tmp_path):
+    assert client.get("/").status_code == 200
+    assert client.get("/api/books", headers={"host": "evil.example"}).status_code == 403
+    assert client.post("/api/books", json={}, headers={"X-Library": ""}).status_code == 403
+    assert client.post("/api/books", content=b"x" * 100_001).status_code == 413
+    outside = TestClient(client.app, base_url="http://my-mac.local", client=("8.8.8.8", 5))
+    assert outside.get("/api/books").status_code == 403
+    with pytest.raises(ValueError):
+        create_app(tmp_path, "8.8.8.0/24")
+
+
+def test_backup_restores(tmp_path):
+    store = Store(tmp_path / "a")
+    empty = dict(authors=["Я"], language="", publisher="", year=None, pages=None, description="")
+    store.create(dict(title="Книга", **empty), dict(owner="", shelf="", note=""), EN)
+    store.set_cover(1, b"jpeg", "test")
+    folder = tmp_path / "a/backups"
+    folder.mkdir()
+    for n in range(10, 30):
+        (folder / f"library-2020-01-{n}.sqlite3").touch()
+    copy = store.backup()
+    assert len(list(folder.iterdir())) == 14
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b/library.sqlite3").write_bytes(copy.read_bytes())
+    assert Store(tmp_path / "b").by_isbn(EN)["authors"] == ["Я"]
+    assert Store(tmp_path / "b").cover(1) == b"jpeg"

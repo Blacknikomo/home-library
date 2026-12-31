@@ -1,1 +1,32 @@
 # home-library
+
+A catalogue of the paper books at home. Photograph the barcode, check the record, save. Agents add short reviews and recommend what to read.
+
+## Run locally
+
+Python 3.10 or newer.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m library.app        # http://localhost:3001
+.venv/bin/python -m pytest -q
+```
+
+Data is stored in `data/`. A daily copy goes to `data/backups/`, the last 14 are kept. Each copy is complete, including covers.
+
+## Install on a Mac
+
+```sh
+python3 install.py
+```
+
+The installer detects the Mac's address, network prefix and `.local` name. Override them with `--lan 192.168.0.10/24` and `--host my-mac.local`. Run it again if the router gives the Mac a new address. The service accepts requests only from that subnet and from the Mac itself. There are no logins, so everyone on the home network can edit the catalogue. Data lives in `~/Library/Application Support/HomeLibrary/data`.
+
+Open the printed address on a phone. Add `?kiosk` for a touch-only, read-only layout.
+
+To restore a backup, stop the service (`launchctl bootout gui/$(id -u)/local.homelibrary.web`), move `library.sqlite3` and any `library.sqlite3-wal` and `-shm` files aside, copy a backup to `library.sqlite3`, then run the installer again.
+
+## Agents
+
+See [AGENTS.md](AGENTS.md).
