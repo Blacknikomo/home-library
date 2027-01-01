@@ -4,3 +4,4 @@ httpx>=0.27,<1
 pillow>=10
 pillow-heif>=0.16
 zxing-cpp>=2.2,<4
+mcp>=2.4,<3; python_version >= "3.11"

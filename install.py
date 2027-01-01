@@ -34,10 +34,21 @@ def detect_lan():
     return ""
 
 
+def env_hosts(path):
+    """Names from LIBRARY_HOSTS in .env. They are private, so they stay out of the repository and the docs."""
+    if not path.exists():
+        return []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "LIBRARY_HOSTS":
+            return [h.strip() for h in value.strip().strip("\"'").split(",") if h.strip()]
+    return []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lan", help="private IPv4 address with prefix, e.g. 192.168.0.10/24 (default: detected)")
-    parser.add_argument("--host", action="append", default=[], help="host name, e.g. my-mac.local (repeatable; default: detected)")
+    parser.add_argument("--host", action="append", default=[], help="host name, e.g. my-mac.local (repeatable; default: detected, plus LIBRARY_HOSTS from .env)")
     parser.add_argument("--port", type=int, default=3001)
     args = parser.parse_args()
     if sys.platform != "darwin":
@@ -49,7 +60,7 @@ def main():
         parser.error("Could not detect the home network. Pass --lan")
     if not args.host:
         name = output("/usr/sbin/scutil", "--get", "LocalHostName")
-        args.host = [f"{name}.local"] if name else []
+        args.host = list(dict.fromkeys([*([f"{name}.local"] if name else []), *env_hosts(ROOT / ".env")]))
     print("Network:", args.lan, "Names:", ", ".join(args.host) or "none")
     if "/" not in args.lan:
         parser.error("Add the network prefix, for example /24")

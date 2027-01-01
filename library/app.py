@@ -5,19 +5,19 @@ import ipaddress
 import os
 import re
 import struct
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
-from typing import Annotated, List, Literal, Optional
+from typing import Annotated, Optional
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import ExifTags, Image
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import isbn as isbns
 from . import scan, sources
+from .models import BookEdit, Copy, NewBook, Reading, Review, Unresolved
 from .store import Duplicate, Stale, Store
 
 STATIC = Path(__file__).parent / "static"
@@ -34,61 +34,6 @@ COVER_TRANSPOSE = {
     8: Image.Transpose.ROTATE_90,
 }
 COVER_PATH = re.compile(r"/api/books/[^/]+/cover/?")
-
-
-class Model(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-
-class Book(Model):
-    title: str = Field(min_length=1, max_length=500)
-    authors: List[str] = Field(default_factory=list, max_length=30)
-    language: str = Field("", max_length=10)
-    publisher: str = Field("", max_length=300)
-    year: Optional[int] = Field(None, ge=1400, le=2100)
-    pages: Optional[int] = Field(None, ge=1, le=20000)
-    description: str = Field("", max_length=10000)
-
-
-class BookEdit(Book):
-    revision: int  # the version the form was opened with
-
-
-class Copy(Model):
-    owner: str = Field("", max_length=60)
-    shelf: str = Field("", max_length=60)
-    note: str = Field("", max_length=1000)
-
-
-class NewBook(Model):
-    isbn: Optional[str] = None
-    book: Book
-    copy_: Copy = Field(default_factory=Copy, alias="copy")
-
-
-class Unresolved(Model):
-    isbn: str
-    copy_: Copy = Field(default_factory=Copy, alias="copy")
-    replace: bool = False  # otherwise the owner and shelf stored first are kept
-
-
-class Reading(Model):
-    person: str = Field(min_length=1, max_length=60)
-    status: Literal["want", "reading", "read", "abandoned"]
-    rating: Optional[int] = Field(None, ge=1, le=5)
-    recall: Optional[int] = Field(None, ge=1, le=5)
-    note: str = Field("", max_length=5000)
-    vault_note: str = Field("", max_length=300)
-    revision: int = 0  # 0 means there was no record for this person yet
-
-
-class Review(Model):
-    summary: str = Field(min_length=20, max_length=5000)
-    themes: List[str] = Field(default_factory=list, max_length=12)
-    sources: List[Annotated[str, StringConstraints(pattern=r"^https?://[^\s/]+\S*$", max_length=1000)]] = Field(default_factory=list, max_length=12)
-    confidence: Literal["high", "medium", "low"]
-    author: str = Field(min_length=1, max_length=80)
-    replace: bool = False
 
 
 def cover_jpeg(data, *, automatic=False):
@@ -138,6 +83,12 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
     if network and (not network.is_private or network.prefixlen < 8):
         raise ValueError("Configure a private home subnet")
     names = {"localhost", "127.0.0.1", "host.docker.internal", *(h.lower() for h in hosts)}
+    try:
+        from .mcp_server import create_mcp
+        mcp = create_mcp(store)
+    except ImportError as error:  # the catalogue must start even if the SDK is not installed yet
+        print("MCP is off:", error, flush=True)
+        mcp = None
     lookups = {}  # ISBN -> last result, so that only lookup results supply download addresses
 
     @asynccontextmanager
@@ -152,7 +103,9 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
         task = asyncio.create_task(backups())
         app.state.client = client_factory()
         try:
-            yield
+            # Only the routes are borrowed from the MCP application, so its session manager is started here.
+            async with mcp.session_manager.run() if mcp else nullcontext():
+                yield
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -173,7 +126,8 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
             return Response(status_code=403)
         if request.method not in ("GET", "HEAD"):
             # Another site cannot send this header without CORS permission, which is never given.
-            if request.headers.get("x-library") != "1":
+            # MCP clients do not know it. The SDK refuses every request with an Origin, so pages cannot call /mcp.
+            if request.url.path != "/mcp" and request.headers.get("x-library") != "1":
                 return Response(status_code=403)
             length = request.headers.get("content-length", "")
             cover_upload = request.method == "PUT" and COVER_PATH.fullmatch(request.url.path)
@@ -356,6 +310,9 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
     @app.get("/")
     def home():
         return FileResponse(STATIC / "index.html")
+
+    if mcp:
+        app.router.routes.extend(mcp.http_app.routes)  # only /mcp; a mount at "/" would also catch API paths
 
     return app
 
