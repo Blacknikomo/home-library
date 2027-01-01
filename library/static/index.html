@@ -11,9 +11,10 @@
 <header>
   <h1>Библиотека <small id="count"></small></h1>
   <div class="actions edit">
-    <label class="button primary" for="photo">Снять штрихкод</label>
+    <button id="scan" type="button" class="primary" hidden>Сканировать</button>
+    <label id="photo-label" class="button primary" for="photo">Снять штрихкод</label>
     <input id="photo" class="visually-hidden" type="file" accept="image/*" capture="environment">
-    <button id="manual" type="button">Ввести вручную</button>
+    <button id="manual" type="button">Вручную</button>
   </div>
 </header>
 <form id="filters" role="search">
@@ -23,6 +24,7 @@
   <select name="shelf" aria-label="Полка"></select>
   <select name="status" aria-label="Статус чтения"></select>
 </form>
+<button id="unresolved" type="button" class="edit" hidden></button>
 <p id="message" role="status" aria-live="polite"></p>
 <main id="books"></main>
 <dialog id="dialog"></dialog>

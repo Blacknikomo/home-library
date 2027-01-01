@@ -36,11 +36,24 @@ def main():
         listing.add_argument("--" + name, default="")
     sub.add_parser("pending", help="books without a review")
     sub.add_parser("show", help="one full record").add_argument("id", type=int)
+    sub.add_parser("unresolved", help="scanned ISBNs that no source knows")
+    resolve = sub.add_parser("resolve", help="create the book for an unresolved ISBN from JSON on stdin")
+    resolve.add_argument("isbn")
     review = sub.add_parser("review", help="save a review from JSON on stdin")
     review.add_argument("id", type=int)
     args = parser.parse_args()
     if args.command == "show":
         print(json.dumps(call(f"books/{args.id}"), ensure_ascii=False, indent=1))
+    elif args.command == "unresolved":
+        for row in call("unresolved"):
+            print(json.dumps(row, ensure_ascii=False))
+    elif args.command == "resolve":
+        row = next((r for r in call("unresolved") if r["isbn"] == args.isbn), None)
+        if not row:
+            sys.exit("This ISBN is not in the unresolved list")
+        copy = {k: row[k] for k in ("owner", "shelf", "note")}
+        saved = call("books", "POST", {"isbn": args.isbn, "book": json.load(sys.stdin), "copy": copy})
+        print("saved:", saved["id"], saved["title"])
     elif args.command == "review":
         saved = call(f"books/{args.id}/review", "PUT", json.load(sys.stdin))
         print("saved:", saved["title"])

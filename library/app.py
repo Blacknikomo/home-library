@@ -52,6 +52,12 @@ class NewBook(Model):
     copy_: Copy = Field(default_factory=Copy, alias="copy")
 
 
+class Unresolved(Model):
+    isbn: str
+    copy_: Copy = Field(default_factory=Copy, alias="copy")
+    replace: bool = False  # otherwise the owner and shelf stored first are kept
+
+
 class Reading(Model):
     person: str = Field(min_length=1, max_length=60)
     status: Literal["want", "reading", "read", "abandoned"]
@@ -120,9 +126,11 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
                 if not length.isdecimal() or int(length) > limit:
                     return Response(status_code=413)
         response = await call_next(request)
-        response.headers.setdefault("Cache-Control", "no-store")
+        vendored = request.url.path.startswith("/static/vendor/") and response.status_code == 200
+        response.headers.setdefault(  # vendored paths carry a version, and the scanner is about 1 MB
+            "Cache-Control", "public, max-age=31536000, immutable" if vendored else "no-store")
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
@@ -194,6 +202,22 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
             except Exception as error:  # the book is already saved; a cover is optional
                 print("cover failed:", type(error).__name__, flush=True)
         return await asyncio.to_thread(store.get, book_id)
+
+    @app.get("/api/unresolved")
+    def unresolved():
+        return store.unresolved()
+
+    @app.post("/api/unresolved", status_code=201)
+    def add_unresolved(body: Unresolved):
+        try:
+            return store.add_unresolved(parse_isbn(body.isbn), body.copy_.model_dump(), body.replace)
+        except Duplicate as error:
+            raise HTTPException(409, dict(message="Эта книга уже есть в каталоге", id=error.book_id))
+
+    @app.delete("/api/unresolved/{text}", status_code=204)
+    def delete_unresolved(text: str):
+        if not store.delete_unresolved(parse_isbn(text)):
+            raise HTTPException(404, "Этого ISBN нет в списке")
 
     def save_cover(book_id, data, source):
         try:

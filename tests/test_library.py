@@ -1,3 +1,4 @@
+import asyncio
 import io
 
 import httpx
@@ -73,6 +74,27 @@ def test_marc():
     assert sources.parse_marc(MARC.format(isbn=EN, more=cancelled), RU) == {}
 
 
+@pytest.mark.parametrize("role,kept", [
+    ('<subfield code="e">author.</subfield>', True), ('<subfield code="4">aut</subfield>', True),
+    ('<subfield code="4">http://id.loc.gov/vocabulary/relators/aut</subfield>', True),
+    ('<subfield code="e">translator.</subfield>', False), ("", False)])
+def test_marc_second_author(role, kept):
+    more = f'<datafield tag="700"><subfield code="a">Werner, Jana,</subfield>{role}</datafield>'
+    authors = sources.parse_marc(MARC.format(isbn=EN, more=more), EN)["authors"]
+    assert authors[1:] == (["Jana Werner"] if kept else [])
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Old tales. With stories on the c[Bokinfo]", "Old tales. With stories on the…"),
+    ("Two classic tales.[Bokinfo]", "Two classic tales."), ("Plain text", "Plain text")])
+def test_libris_description(text, expected):
+    xml = MARC.format(isbn=EN, more=f'<datafield tag="520"><subfield code="a">{text}</subfield></datafield>')
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=xml))) as c:
+            return await sources.libris(c, EN)
+    assert asyncio.run(run())["description"] == expected
+
+
 def test_merge_prefers_cyrillic():
     book, origin = sources.merge(RU, [("openlibrary", {"title": "Idiot", "pages": 5}), ("k10plus", {"title": "Идиот"})])
     assert (book["title"], origin["title"], book["pages"], book["language"]) == ("Идиот", "k10plus", 5, "ru")
@@ -80,6 +102,7 @@ def test_merge_prefers_cyrillic():
 
 def test_source_order():
     assert [[n for n, _ in sources.route(i)][0] for i in (RU, DE, EN)] == ["fantlab", "dnb", "openlibrary"]
+    assert [[n for n, _ in sources.route(i)].count("loc") for i in (RU, DE, EN, "9798893732740")] == [0, 0, 1, 1]
 
 
 def test_cover_hosts():
@@ -119,7 +142,7 @@ def add(client, title="Книга", code=None, copy=None, **book):
 def test_scan_to_catalogue(client):
     assert client.post("/api/scan", content=data(barcode())).json() == {"isbns": [EN]}
     found = client.get(f"/api/lookup/{EN}").json()
-    assert found["sources"] == {"dnb": "error", "k10plus": "missing", "openlibrary": "found"}
+    assert found["sources"] == {"loc": "missing", "libris": "missing", "dnb": "error", "k10plus": "missing", "openlibrary": "found"}
     assert found["book"]["title"] == "Pride and Prejudice"
 
 
@@ -222,6 +245,31 @@ def test_access(client, tmp_path):
     assert outside.get("/api/books").status_code == 403
     with pytest.raises(ValueError):
         create_app(tmp_path, "8.8.8.0/24")
+
+
+def test_scanner_files(client):
+    page = client.get("/")
+    assert "script-src 'self' 'wasm-unsafe-eval';" in page.headers["content-security-policy"]
+    assert page.headers["cache-control"] == "no-store"
+    wasm = client.get("/static/vendor/zxing-wasm-3.1.9/reader/zxing_reader.wasm")
+    assert wasm.headers["content-type"] == "application/wasm" and "immutable" in wasm.headers["cache-control"]
+    assert client.get("/static/vendor/missing.js").headers["cache-control"] == "no-store"
+
+
+def test_unresolved(client):
+    def keep(shelf, **more):
+        return client.post("/api/unresolved", json={"isbn": "978-3-15-000001-4", "copy": {"owner": "A", "shelf": shelf}, **more})
+    assert keep("1").json()["shelf"] == "1"
+    assert keep("2").json()["shelf"] == "1"  # a repeated scan keeps what was stored
+    assert keep("3", replace=True).json()["shelf"] == "3"
+    assert [r["isbn"] for r in client.get("/api/unresolved").json()] == [DE]
+    assert client.get("/api/facets").json()["unresolved"] == 1 and client.get("/api/books").json() == []
+    book = add(client, "Faust", DE).json()
+    assert client.get("/api/unresolved").json() == []
+    assert keep("1").json()["detail"]["id"] == book["id"]
+    assert client.post("/api/unresolved", json={"isbn": "123"}).status_code == 422
+    client.post("/api/unresolved", json={"isbn": RU})
+    assert [client.delete(f"/api/unresolved/{RU}").status_code for _ in range(2)] == [204, 404]
 
 
 def test_backup_restores(tmp_path):

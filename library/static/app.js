@@ -1,14 +1,17 @@
+import * as scanner from './scanner.js';
+
 const $ = (s, root = document) => root.querySelector(s);
 const dialog = $('#dialog'), filters = $('#filters'), photo = $('#photo');
 const kiosk = new URLSearchParams(location.search).has('kiosk');
 document.body.classList.toggle('kiosk', kiosk);
 const STATUS = {unread: 'Не читали', want: 'Хочу прочитать', reading: 'Читаю', read: 'Прочитано', abandoned: 'Брошено'};
 const CONFIDENCE = {high: 'высокая', medium: 'средняя', low: 'низкая, мало данных'};
-const SOURCES = {dnb: 'DNB', k10plus: 'K10plus', openlibrary: 'Open Library', fantlab: 'FantLab'};
+const SOURCES = {loc: 'Библиотека Конгресса', libris: 'Libris', dnb: 'DNB', k10plus: 'K10plus', openlibrary: 'Open Library', fantlab: 'FantLab'};
 const languages = new Intl.DisplayNames('ru', {type: 'language'});
 const languageName = code => { try { return languages.of(code); } catch { return code; } };
 let facets = {languages: [], owners: [], shelves: [], people: []}, request = 0;
 let generation = 0; // changes whenever the dialog does, so that a late reply cannot replace newer work
+let stopCamera = null; // set while the scanner is open
 let busy = false;   // a save is in flight: the dialog must stay
 const remembered = key => localStorage.getItem('library.' + key) || '';
 
@@ -62,6 +65,8 @@ async function load() {
     if (mine !== request) return;
     facets = f;
     $('#count').textContent = f.total || '';
+    $('#unresolved').hidden = !f.unresolved;
+    $('#unresolved').textContent = `На разбор: ${f.unresolved}`;
     fill('language', 'Все языки', f.languages.map(c => [c, languageName(c)]));
     fill('owner', 'Чьи угодно', f.owners.map(o => [o, o]));
     fill('shelf', 'Все полки', f.shelves.map(o => [o, o]));
@@ -83,11 +88,14 @@ function fill(name, all, options) {
   select.hidden = !options.length;
 }
 
-dialog.addEventListener('close', () => { generation++; });
+// Every change of the dialog passes here, so the camera cannot outlive the scanner.
+function advance() { generation++; stopCamera?.(); stopCamera = null; }
+
+dialog.addEventListener('close', advance);
 dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 
 function open(title, ...content) {
-  generation++;
+  advance();
   dialog.replaceChildren(el('div', {className: 'top'}, el('h2', {}, title),
     el('button', {type: 'button', onclick: () => { if (!busy) dialog.close(); }}, 'Закрыть')), ...content.filter(Boolean));
   if (!dialog.open) dialog.showModal();
@@ -113,10 +121,11 @@ function form(fields, submitLabel, save, extra, cancellable = false) {
     event.preventDefault();
     const values = Object.fromEntries(new FormData(event.target));
     if (busy) return;
-    busy = !cancellable; button.disabled = true; error.textContent = '';
-    try { await save(values); }
+    const buttons = event.target.querySelectorAll('.actions button');
+    busy = !cancellable; buttons.forEach(b => { b.disabled = true; }); error.textContent = '';
+    try { await save(values, event.submitter); }
     catch (e) { error.textContent = e.message; }
-    finally { if (!cancellable) busy = false; button.disabled = false; }
+    finally { if (!cancellable) busy = false; buttons.forEach(b => { b.disabled = false; }); }
   }}, fields, error, el('div', {className: 'actions'}, button, extra));
 }
 
@@ -141,20 +150,71 @@ const copyValues = (v, note = '') => {
   return {owner: v.owner, shelf: v.shelf, note};
 };
 
-function addForm(isbn, book = {}, sources = {}) {
+function addForm(isbn, book = {}, sources = {}, copy = lastCopy()) {
   const found = Object.entries(sources).filter(([, s]) => s === 'found').map(([n]) => SOURCES[n]);
   const failed = Object.entries(sources).filter(([, s]) => s === 'error').map(([n]) => SOURCES[n]);
+  const again = isbn && scanner.available();
   const hint = !isbn ? 'Для книг без ISBN или без штрихкода.' :
     [found.length ? `Найдено: ${found.join(', ')}. Проверьте данные.` : 'В каталогах этой книги нет. Заполните карточку сами.',
       failed.length && `Не ответили: ${failed.join(', ')}.`].filter(Boolean).join(' ');
   open(isbn ? 'Новая книга' : 'Добавить вручную', el('p', {className: 'meta'}, isbn && `ISBN ${isbn}. `, hint),
     !isbn && form([field('Есть ISBN? Найдём данные', 'isbn', '', {inputMode: 'text', required: true}, true)],
       'Найти по ISBN', v => lookup(v.isbn), null, true),
-    form([...bookFields(book), ...copyFields(lastCopy())], 'Сохранить', async v => {
+    form([...bookFields(book), ...copyFields(copy)], again ? 'Сохранить и сканировать дальше' : 'Сохранить', async (v, submitter) => {
       try { await api('books', 'POST', {isbn, book: bookValues(v), copy: copyValues(v)}); }
       catch (e) { if (e.id) return show(await api('books/' + e.id), e.message); throw e; }
+      if (again && submitter?.value !== 'close') {
+        scanLive({saved: v.title, skip: isbn}); // not awaited: it runs until the next book is found
+        load();
+        return;
+      }
       dialog.close(); say(`Добавлено: ${v.title}`); await load();
-    }));
+    }, again && el('button', {value: 'close'}, 'Сохранить')));
+}
+
+// No source knows the book: the ISBN is stored at once, and the card can wait.
+async function keepUnresolved({isbn, sources}) {
+  const mine = generation;
+  let kept;
+  try { kept = await api('unresolved', 'POST', {isbn, copy: lastCopy()}); }
+  catch (error) {
+    if (mine !== generation) return;
+    addForm(isbn, {}, sources);
+    dialog.append(el('p', {className: 'danger', role: 'alert'}, `Отложить ISBN не удалось: ${error.message}`));
+    return;
+  }
+  load();
+  if (mine !== generation) return;
+  const again = scanner.available();
+  const failed = Object.entries(sources).filter(([, s]) => s === 'error').map(([n]) => SOURCES[n]);
+  open('Сохранено на разбор',
+    el('p', {role: 'status'}, `ISBN ${isbn} сохранён. В каталогах этой книги нет, данные можно добавить позже.`,
+      failed.length && ` Не ответили: ${failed.join(', ')}.`),
+    form(copyFields(kept), again ? 'Сканировать дальше' : 'Готово', async v => {
+      const changed = v.owner.trim() !== kept.owner || v.shelf.trim() !== kept.shelf;
+      const copy = copyValues(v, kept.note);
+      if (changed) await api('unresolved', 'POST', {isbn, copy, replace: true});
+      if (again) scanLive({saved: `ISBN ${isbn}`, skip: isbn});
+      else dialog.close();
+    }),
+    el('div', {className: 'actions', style: 'margin-top:12px'},
+      el('button', {type: 'button', onclick: () => addForm(isbn, {}, sources, kept)}, 'Заполнить сейчас')));
+}
+
+async function showUnresolved() {
+  try {
+    const rows = await api('unresolved');
+    if (!rows.length) { dialog.close(); await load(); return; }
+    open('На разбор', el('p', {className: 'meta'}, 'Этих книг нет в каталогах. Попросите агента разобрать список или заполните сами.'),
+      ...rows.map(r => el('div', {className: 'copy'},
+        el('span', {}, r.isbn, el('br'), el('span', {className: 'meta'}, [r.owner, r.shelf].filter(Boolean).join(' · ') || 'полка не указана')),
+        el('div', {className: 'actions'},
+          el('button', {type: 'button', onclick: () => addForm(r.isbn, {}, {}, r)}, 'Заполнить'),
+          el('button', {type: 'button', className: 'danger', onclick: async () => {
+            try { await api('unresolved/' + r.isbn, 'DELETE'); await showUnresolved(); await load(); }
+            catch (e) { dialog.close(); say(e.message, true); }
+          }}, 'Убрать')))));
+  } catch (error) { dialog.close(); say(error.message, true); }
 }
 
 async function lookup(isbn) {
@@ -162,7 +222,8 @@ async function lookup(isbn) {
   const result = await api('lookup/' + encodeURIComponent(isbn));
   if (mine !== generation) return;
   if (result.existing) show(result.existing, 'Эта книга уже есть в каталоге.');
-  else addForm(result.isbn, result.book, result.sources);
+  else if (result.book.title) addForm(result.isbn, result.book, result.sources);
+  else await keepUnresolved(result);
 }
 
 photo.addEventListener('change', async () => {
@@ -185,6 +246,42 @@ photo.addEventListener('change', async () => {
 
 });
 
+async function scanLive({saved, skip} = {}) {
+  const video = el('video', {className: 'camera', muted: true, playsInline: true, autoplay: true});
+  const hint = el('p', {role: 'status'}, saved
+    ? `Сохранено: ${saved}. Наведите камеру на следующую книгу.` : 'Наведите камеру на штрихкод на задней обложке.');
+  const tools = el('div', {className: 'actions'}, el('button', {type: 'button', onclick: () => {
+    advance(); dialog.close(); photo.click(); // the close event is late, and the phone needs the camera now
+  }}, 'Снять на фото'));
+  say();
+  open('Сканировать ISBN', video, hint, tools);
+  const mine = generation, control = new AbortController();
+  let torch;
+  stopCamera = () => control.abort();
+  try {
+    const isbn = await scanner.scan(video, control.signal, {
+      skip,
+      onhint: text => { hint.textContent = text; },
+      ontorch: set => {
+        let on = false;
+        const button = el('button', {type: 'button', onclick: async () => {
+          try { await set(!on); on = !on; button.textContent = on ? 'Выключить фонарик' : 'Включить фонарик'; }
+          catch { button.remove(); }
+        }}, 'Включить фонарик');
+        torch = button;
+        tools.append(button);
+      }});
+    if (!isbn || mine !== generation) return;
+    video.hidden = true; torch?.remove();
+    navigator.vibrate?.(60);
+    hint.textContent = `ISBN ${isbn}: ищу в каталогах…`;
+    await find(isbn);
+  } catch (error) {
+    if (mine !== generation) return;
+    video.hidden = true; torch?.remove(); hint.textContent = error.message; hint.classList.add('danger');
+  }
+}
+
 async function find(isbn) {
   const mine = generation;
   say(`ISBN ${isbn}: ищу в каталогах…`);
@@ -198,6 +295,8 @@ function show(book, notice) {
     .filter(Boolean).join(' · ');
   const r = book.review;
   open(book.title, notice && el('p', {role: 'status'}, notice),
+    notice && scanner.available() && el('div', {className: 'actions edit'},
+      el('button', {type: 'button', className: 'primary', onclick: () => scanLive()}, 'Сканировать дальше')),
     el('div', {className: 'detail'}, cover(book), el('div', {},
       el('p', {}, book.authors.join(', ') || 'Автор не указан'), el('p', {className: 'meta'}, facts),
       book.isbn && el('p', {className: 'meta'}, 'ISBN ' + book.isbn),
@@ -265,6 +364,15 @@ function readingForm(book, refresh) {
   open('Отметить чтение', node);
 }
 
+if (scanner.available()) {
+  $('#scan').hidden = false;
+  $('#photo-label').classList.remove('primary');
+  $('#photo-label').textContent = 'По фото';
+}
+$('#scan').addEventListener('click', () => scanLive());
+// Do not keep the camera on behind another app or tab.
+document.addEventListener('visibilitychange', () => { if (document.hidden && stopCamera) dialog.close(); });
+$('#unresolved').addEventListener('click', showUnresolved);
 $('#manual').addEventListener('click', () => addForm(null));
 filters.addEventListener('submit', e => e.preventDefault());
 let timer;

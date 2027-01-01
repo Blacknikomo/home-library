@@ -11,7 +11,7 @@ from . import isbn as isbns
 
 FIELDS = ("title", "authors", "language", "publisher", "year", "pages", "description", "cover_url")
 LANGUAGES = {"rus": "ru", "ger": "de", "deu": "de", "eng": "en", "fre": "fr", "fra": "fr", "ita": "it",
-             "spa": "es", "lat": "la", "pol": "pl", "ukr": "uk", "tur": "tr"}
+             "spa": "es", "lat": "la", "pol": "pl", "ukr": "uk", "tur": "tr", "swe": "sv"}
 COVER_HOSTS = ("openlibrary.org", "archive.org", "fantlab.ru")
 MAX_COVER = 5_000_000
 CYRILLIC = re.compile("[\u0400-\u04ff]")
@@ -67,9 +67,11 @@ def parse_marc(xml, isbn13):
         authors = []
         for tag in ("100", "700"):
             for sub in rows(tag):
-                role = sub.get("4", [])
+                # The role is a code, a link ending with the code, or a word.
+                author = (any(v.rsplit("/", 1)[-1] == "aut" for v in sub.get("4", []))
+                          or any(clean(v).rstrip(".").lower() == "author" for v in sub.get("e", [])))
                 name = person(sub.get("a", [""])[0])
-                if name and name not in authors and (tag == "100" or "aut" in role):
+                if name and name not in authors and (tag == "100" or author):
                     authors.append(name)
         control = next((v for t, v, _ in fields if t == "008"), "")
         code = first("041", "a") or control[35:38]
@@ -126,6 +128,26 @@ async def k10plus(client, code):
     return parse_marc(r.raise_for_status().content, code)
 
 
+async def loc(client, code):
+    # The Library of Congress serves this interface over plain HTTP only.
+    r = await client.get("http://lx2.loc.gov:210/lcdb", params=dict(
+        version="1.1", operation="searchRetrieve", query=f"bath.isbn={code}",
+        recordSchema="marcxml", maximumRecords=5))
+    return parse_marc(r.raise_for_status().content, code)
+
+
+async def libris(client, code):
+    """Swedish union catalogue: book trade records cover recent gift editions that other libraries skip."""
+    r = await client.get("https://libris.kb.se/xsearch", params=dict(query=f"isbn:{code}", format="marcxml", n=5))
+    book = parse_marc(r.raise_for_status().content, code)
+    if "description" in book:  # trade blurbs are cut mid-word and end with the supplier's name
+        text, mark, _ = book["description"].partition("[Bokinfo]")
+        if mark and not text.endswith((".", "!", "?")):
+            text = text.rpartition(" ")[0] + "…"
+        book["description"] = text
+    return book
+
+
 async def openlibrary(client, code):
     r = await client.get("https://openlibrary.org/api/books",
                          params=dict(bibkeys=f"ISBN:{code}", format="json", jscmd="data"))
@@ -143,7 +165,8 @@ def route(isbn13):
     if isbn13.startswith("9783"):
         return (("dnb", dnb), ("k10plus", k10plus), ("openlibrary", openlibrary))
     # German libraries describe foreign books less precisely, sometimes with the wrong language.
-    return (("openlibrary", openlibrary), ("k10plus", k10plus), ("dnb", dnb))
+    return (("openlibrary", openlibrary), ("loc", loc), ("libris", libris),
+            ("k10plus", k10plus), ("dnb", dnb))
 
 
 def merge(isbn13, results):

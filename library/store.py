@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS reviews(
   created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS covers(
   edition_id INTEGER PRIMARY KEY REFERENCES editions ON DELETE CASCADE, jpeg BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS unresolved(
+  isbn TEXT PRIMARY KEY, owner TEXT NOT NULL, shelf TEXT NOT NULL, note TEXT NOT NULL, created TEXT NOT NULL);
 """
 EDITION = ("title", "authors", "language", "publisher", "year", "pages", "description")
 
@@ -142,7 +144,28 @@ class Store:
                 (isbn, json.dumps(provenance or {}), now(), *values)).lastrowid
             self._copy(db, book_id, copy)
             self._index(db, book_id)
+            db.execute("DELETE FROM unresolved WHERE isbn=?", (isbn,))
         return book_id
+
+    def add_unresolved(self, isbn, copy, replace=False):
+        """Remember a scanned ISBN that no source knows. It leaves the list when its book is created."""
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute("SELECT id FROM editions WHERE isbn=?", (isbn,)).fetchone()
+            if old:
+                raise Duplicate(old["id"])
+            db.execute("INSERT INTO unresolved VALUES(?,?,?,?,?) ON CONFLICT(isbn) DO "
+                       + ("UPDATE SET owner=excluded.owner,shelf=excluded.shelf,note=excluded.note" if replace else "NOTHING"),
+                       (isbn, copy["owner"], copy["shelf"], copy["note"], now()))
+            return dict(db.execute("SELECT * FROM unresolved WHERE isbn=?", (isbn,)).fetchone())
+
+    def unresolved(self):
+        with self.db() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM unresolved ORDER BY created, isbn")]
+
+    def delete_unresolved(self, isbn):
+        with self.db() as db:
+            return db.execute("DELETE FROM unresolved WHERE isbn=?", (isbn,)).rowcount > 0
 
     def update(self, book_id, book, revision):
         with self.db() as db:
@@ -231,6 +254,7 @@ class Store:
                 total=db.execute("SELECT count(*) FROM editions").fetchone()[0],
                 unreviewed=db.execute("SELECT count(*) FROM editions WHERE id NOT IN "
                                       "(SELECT edition_id FROM reviews)").fetchone()[0],
+                unresolved=db.execute("SELECT count(*) FROM unresolved").fetchone()[0],
                 languages=values("SELECT DISTINCT language FROM editions ORDER BY 1"),
                 owners=values("SELECT DISTINCT owner FROM copies ORDER BY 1"),
                 shelves=values("SELECT DISTINCT shelf FROM copies ORDER BY 1"),

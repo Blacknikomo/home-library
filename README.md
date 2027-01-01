@@ -1,6 +1,6 @@
 # home-library
 
-A catalogue of the paper books at home. Photograph the barcode, check the record, save. Agents add short reviews and recommend what to read.
+A catalogue of the paper books at home. Scan the barcode, check the record, save. Agents add short reviews and recommend what to read.
 
 ## Run locally
 
@@ -25,7 +25,20 @@ The installer detects the Mac's address, network prefix and `.local` name. Overr
 
 Open the printed address on a phone. Add `?kiosk` for a touch-only, read-only layout.
 
+To publish the same service on Tailscale, add the tailnet name during install and then proxy HTTPS to the local port:
+
+```sh
+python3 install.py --host "$(scutil --get LocalHostName).local" --host your-device.your-tailnet.ts.net
+tailscale serve --bg 3001
+```
+
+Open `https://your-device.your-tailnet.ts.net/`. If `tailscale serve` says Serve is not enabled, enable it for the node in the Tailscale admin page and run the command again.
+
 To restore a backup, stop the service (`launchctl bootout gui/$(id -u)/local.homelibrary.web`), move `library.sqlite3` and any `library.sqlite3-wal` and `-shm` files aside, copy a backup to `library.sqlite3`, then run the installer again.
+
+## Scanner
+
+Over HTTPS, or on `localhost`, the page reads the barcode from the live camera. Frames are decoded on the device and only the ISBN is sent. Over plain HTTP browsers block the camera, so the page offers a photo instead.
 
 ## Agents
 
