@@ -1,5 +1,7 @@
 import asyncio
 import io
+import struct
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -152,6 +154,141 @@ def test_cover_and_provenance(client):
     saved = add(client, found["title"], RU, authors=found["authors"], year=1999).json()
     assert saved["provenance"] == {"title": "openlibrary", "authors": "openlibrary", "year": "manual", "cover": "openlibrary"}
     assert saved["has_cover"] and client.get(f"/api/books/{saved['id']}/cover").content[:2] == b"\xff\xd8"
+
+
+@pytest.mark.parametrize("kind", ["JPEG", "PNG", "WEBP", "HEIF"])
+def test_upload_cover_formats(client, kind):
+    book = add(client).json()
+    url = f"/api/books/{book['id']}/cover"
+    image = Image.new("RGB", (800, 1200), "blue")
+    response = client.put(url, params={"revision": book["revision"]}, content=data(image, kind),
+                          headers={"Content-Type": "application/octet-stream"})
+    assert response.status_code == 200
+    assert response.json() == {**book, "has_cover": True, "revision": book["revision"] + 1,
+                               "provenance": {**book["provenance"], "cover": "manual"}}
+    response = client.get(url)
+    assert response.headers["content-type"] == "image/jpeg"
+    with Image.open(io.BytesIO(response.content)) as cover:
+        assert (cover.format, cover.size) == ("JPEG", (600, 900))
+
+
+def test_upload_cover_orientation_and_source(client, monkeypatch):
+    async def unexpected_request(*args, **kwargs):
+        pytest.fail("A cover source URL must never be fetched")
+
+    monkeypatch.setattr(client.app.state.client, "send", unexpected_request)
+    monkeypatch.setattr(sources, "fetch_cover", unexpected_request)
+    book = add(client).json()
+    url = f"/api/books/{book['id']}/cover"
+    image = Image.new("RGB", (80, 60), "red")
+    image.paste("blue", (40, 0, 80, 60))
+    exif = Image.Exif()
+    exif[274] = 6  # rotate clockwise
+    exif[270] = "metadata"
+    out = io.BytesIO()
+    image.save(out, "JPEG", exif=exif, comment=b"metadata")
+    source = "https://example.test/cover?a=1&b=2#front"
+    response = client.put(url, params={"revision": book["revision"], "source": source},
+                          content=out.getvalue())
+    assert response.status_code == 200
+    assert response.json()["provenance"] == {**book["provenance"], "cover": source}
+    with Image.open(io.BytesIO(client.get(url).content)) as cover:
+        assert cover.size == (60, 80)
+        assert not cover.getexif()
+        assert "comment" not in cover.info
+        assert cover.getpixel((30, 20))[0] > 240 and cover.getpixel((30, 60))[2] > 240
+
+
+@pytest.mark.parametrize("tag", [282, 296])  # XResolution, ResolutionUnit
+def test_upload_cover_rotates_with_malformed_exif(client, tag):
+    book = add(client).json()
+    url = f"/api/books/{book['id']}/cover"
+    # Build EXIF directly so Pillow cannot normalize the invalid ASCII field at save time.
+    exif = (b"Exif\0\0II" + struct.pack("<HIH", 42, 8, 2)
+            + struct.pack("<HHIH2x", 274, 3, 1, 6)
+            + struct.pack("<HHI4sI", tag, 2, 3, b"in\0\0", 0))
+    image = Image.new("RGB", (80, 60), "red")
+    image.paste("blue", (40, 0, 80, 60))
+    out = io.BytesIO()
+    image.save(out, "JPEG", exif=exif)
+
+    assert client.put(url, params={"revision": book["revision"]}, content=out.getvalue()).status_code == 200
+    with Image.open(io.BytesIO(client.get(url).content)) as cover:
+        assert cover.size == (60, 80)
+        assert not cover.getexif()
+        assert cover.getpixel((30, 20))[0] > 240 and cover.getpixel((30, 60))[2] > 240
+
+
+def test_upload_cover_scales_16_bit_grayscale_png(client):
+    book = add(client).json()
+    url = f"/api/books/{book['id']}/cover"
+    row = [level for level in (0, 16384, 32768, 65535) for _ in range(24)]
+    image = Image.frombytes("I;16", (96, 64), struct.pack("<96H", *row) * 64)
+
+    assert client.put(url, params={"revision": book["revision"]}, content=data(image, "PNG")).status_code == 200
+    with Image.open(io.BytesIO(client.get(url).content)) as cover:
+        assert cover.mode == "L"
+        for x, expected in enumerate((0, 64, 128, 255)):
+            assert cover.getpixel((x * 24 + 12, 32)) == pytest.approx(expected, abs=2)
+
+
+def test_upload_cover_revision_and_automatic_save(client):
+    found = client.get(f"/api/lookup/{RU}").json()["book"]
+    book = add(client, found["title"], RU).json()
+    book_url = f"/api/books/{book['id']}"
+    url = book_url + "/cover"
+    original = client.get(url).content
+    jpeg = data(Image.new("RGB", (80, 120), "blue"))
+    assert client.put(url, params={"revision": book["revision"]}, content=jpeg).status_code == 409
+    assert client.get(url).content == original
+
+    params = {"revision": book["revision"], "replace": "true"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: client.put(url, params=params, content=jpeg), range(2)))
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    saved = next(response.json() for response in responses if response.status_code == 200)
+    assert saved["revision"] == book["revision"] + 1
+    assert saved["provenance"] == {**book["provenance"], "cover": "manual"}
+    replacement = client.get(url).content
+    assert replacement != original
+    assert client.put(book_url, json={"title": "Изменение", "revision": book["revision"]}).status_code == 409
+    client.app.state.store.set_cover(book["id"], original, "late")
+    assert client.get(url).content == replacement
+    assert client.get(book_url).json() == saved
+
+
+def test_upload_cover_rejects_bad_requests(client, monkeypatch):
+    book = add(client).json()
+    url = f"/api/books/{book['id']}/cover"
+    params = {"revision": book["revision"]}
+    image = Image.new("RGB", (80, 120), "red")
+    jpeg = data(image)
+
+    assert client.put(url, params=params, content=jpeg, headers={"X-Library": ""}).status_code == 403
+    assert client.put("/api/books/0/cover", params=params, content=jpeg).status_code == 404
+    assert client.put(url, content=jpeg).status_code == 422
+    for invalid in (b"", b"not an image", jpeg[:-40], data(image, "PNG")[:50],
+                    data(image, "WEBP")[:-20], data(image, "HEIF")[:-20], data(image, "GIF")):
+        response = client.put(url, params=params, content=invalid, headers={"Content-Type": "image/jpeg"})
+        assert response.status_code == 422
+    for source in ("", "file:///cover.jpg", "https:///cover.jpg", "https://[bad", "https://example.test:bad",
+                   "https://user:pass@example.test/cover.jpg", "https://@example.test/",
+                   "https://example.test/" + "a" * 1000):
+        assert client.put(url, params={**params, "source": source}, content=jpeg).status_code == 422
+    monkeypatch.setattr(scan, "MAX_PIXELS", 9599)
+    assert client.put(url, params=params, content=jpeg).status_code == 422
+    assert client.get(url).status_code == 404
+    assert client.get(f"/api/books/{book['id']}").json() == book
+
+
+def test_upload_cover_body_limit(client):
+    book = add(client).json()
+    url = f"/api/books/{book['id']}/cover?revision={book['revision']}"
+    jpeg = data(Image.new("RGB", (80, 120), "red"))
+    assert client.put(url, content=jpeg, headers={"Content-Length": "00025000001"}).status_code == 413
+    assert client.put(url, content=iter([b"x" * 25_000_001])).status_code == 413
+    response = client.put(url, content=iter([jpeg, bytes(25_000_000 - len(jpeg))]))
+    assert response.status_code == 200
 
 
 def test_no_duplicates(client):

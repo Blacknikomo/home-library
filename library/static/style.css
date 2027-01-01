@@ -44,7 +44,9 @@ button:disabled { opacity: .55; cursor: default; }
   display: flex; aspect-ratio: 2 / 3; width: 100%; overflow: hidden; border-radius: 4px 8px 8px 4px;
   background: hsl(var(--hue) 34% 32%); color: #fff; box-shadow: 0 2px 8px #0003;
 }
-.cover img { width: 100%; height: 100%; object-fit: cover; }
+.cover img, .cover canvas { width: 100%; height: 100%; object-fit: cover; }
+.detail .cover:has(img), .cover-form .cover:has(img, canvas) { background: var(--bg); }
+.detail .cover img, .cover-form .cover :is(img, canvas) { object-fit: contain; }
 .cover span { align-self: end; padding: 12px; border-left: 6px solid #fff4; height: 100%; font-weight: 650; overflow-wrap: anywhere; overflow: hidden; }
 .book strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: 8px; line-height: 1.3; }
 .meta { color: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
@@ -57,9 +59,16 @@ dialog::backdrop { background: #0008; }
 .prose { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .tags span { border: 1px solid var(--line); border-radius: 99px; padding: 2px 10px; font-size: 14px; }
+.cover-edit { width: 100%; margin-top: 8px; padding: 6px 4px; justify-content: center; text-align: center; font-size: 14px; line-height: 1.25; }
+.cover-form { display: grid; gap: 12px; min-width: 0; }
+.covers { display: grid; grid-template-columns: repeat(2, minmax(0, 130px)); gap: 16px; }
+.covers p { margin-top: 6px; }
+#cover-file:focus-visible + .button { outline: 3px solid var(--accent); outline-offset: 2px; }
 form.fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
 form.fields label { display: grid; gap: 4px; font-size: 14px; color: var(--soft); min-width: 0; }
 form.fields label > * { color: var(--ink); font-size: 16px; width: 100%; min-width: 0; }
+form.fields label.button { display: inline-flex; color: inherit; font-size: inherit; }
+#cover-file:disabled + .button { opacity: .55; cursor: default; }
 form.fields .wide, form.fields .actions { grid-column: 1 / -1; }
 #unresolved { margin-top: 4px; }
 .viewfinder { position: relative; margin-top: 12px; overflow: hidden; border-radius: 10px; }

@@ -231,15 +231,26 @@ class Store:
                         json.dumps(r["sources"], ensure_ascii=False), r["confidence"], r["author"], now()))
             self._index(db, book_id)
 
-    def set_cover(self, book_id, jpeg, source):
-        """Does nothing if the book was deleted while its cover was downloading."""
+    def set_cover(self, book_id, jpeg, source, *, revision=None, replace=False):
+        """Automatic covers only fill an empty slot. Manual uploads use the edition revision."""
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT provenance FROM editions WHERE id=?", (book_id,)).fetchone()
-            if row:
-                db.execute("INSERT OR REPLACE INTO covers VALUES(?,?)", (book_id, jpeg))
-                db.execute("UPDATE editions SET provenance=? WHERE id=?",
-                           (json.dumps({**json.loads(row["provenance"]), "cover": source}), book_id))
+            row = db.execute(
+                "SELECT revision, provenance, EXISTS(SELECT 1 FROM covers WHERE edition_id=editions.id) AS has_cover "
+                "FROM editions WHERE id=?", (book_id,)).fetchone()
+            if row is None:
+                return None
+            if revision is None:
+                if row["has_cover"]:
+                    return None
+            elif row["revision"] != revision or (row["has_cover"] and not replace):
+                raise Stale
+            db.execute("INSERT OR REPLACE INTO covers VALUES(?,?)", (book_id, jpeg))
+            provenance = {**json.loads(row["provenance"]), "cover": source}
+            db.execute("UPDATE editions SET provenance=?,revision=revision+? WHERE id=?",
+                       (json.dumps(provenance), int(revision is not None), book_id))
+            if revision is not None:
+                return self._books(db, "WHERE id=?", (book_id,))[0]
 
     def cover(self, book_id):
         with self.db() as db:

@@ -39,7 +39,7 @@ async function api(path, method = 'GET', body) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const d = data.detail;
-    throw Object.assign(new Error(typeof d === 'string' ? d : d?.message || 'Проверьте заполненные поля'), {id: d?.id});
+    throw Object.assign(new Error(typeof d === 'string' ? d : d?.message || 'Проверьте заполненные поля'), {id: d?.id, status: response.status});
   }
   return data;
 }
@@ -52,7 +52,7 @@ function say(text = '', error = false) {
 function cover(book) {
   const hue = [...book.title].reduce((h, c) => (h * 31 + c.codePointAt(0)) % 360, 7);
   const box = el('div', {className: 'cover'}, book.has_cover
-    ? el('img', {src: `/api/books/${book.id}/cover`, alt: '', loading: 'lazy'})
+    ? el('img', {src: `/api/books/${book.id}/cover?v=${book.revision}`, alt: '', loading: 'lazy'})
     : el('span', {}, book.title));
   box.style.setProperty('--hue', hue);
   return box;
@@ -296,15 +296,17 @@ async function find(isbn) {
   catch (error) { if (mine === generation) { dialog.close(); say(error.message, true); } else say(); }
 }
 
-function show(book, notice) {
+function show(book, notice, scanNext = scanner.available()) {
   const refresh = async updated => { show(updated); await load(); };
   const facts = [languageName(book.language || '') , book.publisher, book.year, book.pages && `${book.pages} с.`]
     .filter(Boolean).join(' · ');
   const r = book.review;
   open(book.title, notice && el('p', {role: 'status'}, notice),
-    notice && scanner.available() && el('div', {className: 'actions edit'},
+    notice && scanNext && el('div', {className: 'actions edit'},
       el('button', {type: 'button', className: 'primary', onclick: () => scanLive()}, 'Сканировать дальше')),
-    el('div', {className: 'detail'}, cover(book), el('div', {},
+    el('div', {className: 'detail'}, el('div', {}, cover(book),
+      el('button', {type: 'button', className: 'edit cover-edit', onclick: () => coverForm(book, {notice, scanNext: Boolean(notice && scanNext)})},
+        book.has_cover ? 'Заменить обложку' : 'Добавить обложку')), el('div', {},
       el('p', {}, book.authors.join(', ') || 'Автор не указан'), el('p', {className: 'meta'}, facts),
       book.isbn && el('p', {className: 'meta'}, 'ISBN ' + book.isbn),
       book.reading.map(x => el('p', {}, `${x.person}: ${STATUS[x.status].toLowerCase()}`,
@@ -340,6 +342,78 @@ function show(book, notice) {
           try { await api('books/' + book.id, 'DELETE'); dialog.close(); say('Книга удалена'); await load(); }
           catch (e) { dialog.close(); say(e.message, true); }
         }}, 'Удалить книгу'), el('button', {type: 'button', onclick: () => show(book)}, 'Оставить')))}, 'Удалить')));
+}
+
+const COVER_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
+const COVER_NAME = /\.(jpe?g|png|webp|hei[cf])$/i; // some systems give HEIC files no type
+const MAX_COVER = 25_000_000;
+const COVER_ERRORS = {413: 'Файл больше 25 МБ. Выберите фото поменьше.',
+  422: 'Изображение не открывается или слишком большое. Выберите другой файл: JPEG, PNG, WebP или HEIC.'};
+
+// The page policy forbids blob: images, so the preview is drawn on a canvas.
+async function drawPreview(file) {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 600 / Math.max(bitmap.width, bitmap.height));
+  const canvas = el('canvas', {width: Math.max(1, Math.round(bitmap.width * scale)),
+    height: Math.max(1, Math.round(bitmap.height * scale)), role: 'img', 'aria-label': 'Новая обложка'});
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas;
+}
+
+// `context` is what the card showed before; `draft` is a file that still waits for confirmation.
+function coverForm(book, context, draft, warning) {
+  const replacing = book.has_cover, limits = 'JPEG, PNG, WebP или HEIC, до 25 МБ.';
+  let file = null;
+  const input = el('input', {id: 'cover-file', type: 'file', className: 'visually-hidden',
+    accept: [...COVER_TYPES, '.heic', '.heif'].join(','), onchange: () => choose(input.files[0])});
+  const info = el('p', {className: 'meta', role: 'status'}, limits);
+  const blank = () => cover({...book, has_cover: false});
+  const preview = el('div', {}, blank());
+  const back = (fresh, notice) => { show(fresh, notice, context.scanNext); $('.cover-edit', dialog).focus(); };
+
+  const node = form([el('div', {className: 'wide cover-form'},
+    el('div', {className: 'covers'},
+      replacing && el('div', {}, cover(book), el('p', {className: 'meta'}, 'Сейчас')),
+      el('div', {}, preview, el('p', {className: 'meta'}, 'Новая'))),
+    el('div', {}, input, el('label', {className: 'button', htmlFor: 'cover-file'}, 'Выбрать фото или файл')), info,
+    replacing && el('p', {}, 'Прежняя обложка удалится. Вернуть её нельзя.'))],
+  replacing ? 'Заменить обложку' : 'Сохранить обложку', async () => {
+    if (!file) return;
+    const chosenInfo = info.textContent;
+    input.disabled = true; info.textContent = 'Сохраняю обложку…';
+    try {
+      const query = new URLSearchParams({revision: book.revision, ...(replacing && {replace: 'true'})});
+      back(await api(`books/${book.id}/cover?${query}`, 'PUT', file), 'Обложка сохранена.');
+    } catch (e) {
+      if (e.status !== 409) throw COVER_ERRORS[e.status] ? new Error(COVER_ERRORS[e.status]) : e;
+      coverForm(await api('books/' + book.id), context, file,
+        'Карточка изменилась, пока форма была открыта. Сверьте книгу и текущую обложку, затем подтвердите ещё раз.');
+    } finally { input.disabled = false; info.textContent = chosenInfo; }
+    void load(); // the grid catches up by itself; the dialog can already be closed
+  }, el('button', {type: 'button', onclick: () => back(book, context.notice)}, 'Отмена'));
+  const submit = $('.primary', node), error = $('[role=alert]', node);
+  submit.disabled = true;
+
+  async function choose(chosen) {
+    file = null; submit.disabled = true; info.textContent = limits;
+    preview.replaceChildren(blank());
+    error.textContent = !chosen ? '' : !chosen.size ? 'Файл пустой. Выберите другой.'
+      : chosen.size > MAX_COVER ? COVER_ERRORS[413]
+      : !COVER_TYPES.includes(chosen.type) && !COVER_NAME.test(chosen.name) ? COVER_ERRORS[422] : '';
+    if (!chosen || error.textContent) return;
+    file = chosen; submit.disabled = false;
+    info.textContent = `Выбрано: ${chosen.name}`;
+    try {
+      const canvas = await drawPreview(chosen);
+      if (file === chosen) preview.firstChild.replaceChildren(canvas);
+    } catch { if (file === chosen && !input.disabled) info.textContent += '. Показать его здесь не получится, но отправить можно.'; }
+  }
+
+  open(replacing ? 'Заменить обложку' : 'Добавить обложку', warning && el('p', {role: 'alert'}, warning),
+    el('p', {className: 'meta'}, [book.title, book.authors.join(', '), book.year].filter(Boolean).join(' · ')), node);
+  if (draft) choose(draft);
+  input.focus();
 }
 
 function readingForm(book, refresh) {

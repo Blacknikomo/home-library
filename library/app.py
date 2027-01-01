@@ -3,14 +3,17 @@ import asyncio
 import io
 import ipaddress
 import os
+import re
+import struct
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, List, Literal, Optional
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from PIL import Image
+from PIL import ExifTags, Image
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import isbn as isbns
@@ -20,6 +23,17 @@ from .store import Duplicate, Stale, Store
 STATIC = Path(__file__).parent / "static"
 MAX_PHOTO = 25_000_000
 MAX_JSON = 100_000
+COVER_FORMATS = ("JPEG", "PNG", "WEBP", "HEIF")
+COVER_TRANSPOSE = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+COVER_PATH = re.compile(r"/api/books/[^/]+/cover/?")
 
 
 class Model(BaseModel):
@@ -77,13 +91,54 @@ class Review(Model):
     replace: bool = False
 
 
+def cover_jpeg(data, *, automatic=False):
+    try:
+        formats = None if automatic else COVER_FORMATS
+        with Image.open(io.BytesIO(data), formats=formats) as image:
+            if image.width * image.height > scan.MAX_PIXELS:
+                return None
+            if automatic and image.width < 40:
+                return None  # catalogues return a tiny placeholder for a missing cover
+            image.load()
+            # Read only the orientation. Recover usable pixels even if EXIF is malformed.
+            try:
+                transpose = COVER_TRANSPOSE.get(image.getexif().get(ExifTags.Base.Orientation))
+            except (OSError, ValueError, TypeError, SyntaxError, struct.error):
+                transpose = None
+            if image.format == "PNG" and (image.mode == "I" or image.mode.startswith("I;16")):
+                cover = image.convert("I").point(lambda value: value * (1 / 257) + 0.5).convert("L")
+            else:
+                cover = image.convert("RGB")
+            if transpose is not None:
+                cover = cover.transpose(transpose)
+            cover.thumbnail((600, 900))
+            cover.info.clear()
+            out = io.BytesIO()
+            cover.save(out, "JPEG", quality=85)
+            return out.getvalue()
+    except (EOFError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
+
+
+def valid_cover_source(source):
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c == "\\" for c in source):
+        return False
+    try:
+        url = urlsplit(source)
+        port = url.port
+        return (url.scheme in ("http", "https") and bool(url.hostname)
+                and url.username is None and (port is None or 0 <= port <= 65535))
+    except ValueError:
+        return False
+
+
 def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client):
     store = Store(folder)
     network = ipaddress.ip_network(subnet) if subnet else None
     if network and (not network.is_private or network.prefixlen < 8):
         raise ValueError("Configure a private home subnet")
     names = {"localhost", "127.0.0.1", "host.docker.internal", *(h.lower() for h in hosts)}
-    lookups = {}  # ISBN -> last result, so that a client cannot supply a cover address
+    lookups = {}  # ISBN -> last result, so that only lookup results supply download addresses
 
     @asynccontextmanager
     async def lifespan(app):
@@ -121,9 +176,13 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
             if request.headers.get("x-library") != "1":
                 return Response(status_code=403)
             length = request.headers.get("content-length", "")
-            if request.method != "DELETE" or length:
-                limit = MAX_PHOTO if request.url.path == "/api/scan" else MAX_JSON
-                if not length.isdecimal() or int(length) > limit:
+            cover_upload = request.method == "PUT" and COVER_PATH.fullmatch(request.url.path)
+            if length or (request.method != "DELETE" and not cover_upload):
+                limit = MAX_PHOTO if request.url.path == "/api/scan" or cover_upload else MAX_JSON
+                if not length.isascii() or not length.isdecimal():
+                    return Response(status_code=413)
+                digits = length.lstrip("0") or "0"
+                if len(digits) > len(str(limit)) or int(digits) > limit:
                     return Response(status_code=413)
         response = await call_next(request)
         vendored = request.url.path.startswith("/static/vendor/") and response.status_code == 200
@@ -198,7 +257,9 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
             try:
                 data = await sources.fetch_cover(app.state.client, url)
                 if data:
-                    await asyncio.to_thread(save_cover, book_id, data, found["provenance"]["cover_url"])
+                    jpeg = await asyncio.to_thread(cover_jpeg, data, automatic=True)
+                    if jpeg is not None:
+                        await asyncio.to_thread(store.set_cover, book_id, jpeg, found["provenance"]["cover_url"])
             except Exception as error:  # the book is already saved; a cover is optional
                 print("cover failed:", type(error).__name__, flush=True)
         return await asyncio.to_thread(store.get, book_id)
@@ -218,19 +279,6 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
     def delete_unresolved(text: str):
         if not store.delete_unresolved(parse_isbn(text)):
             raise HTTPException(404, "Этого ISBN нет в списке")
-
-    def save_cover(book_id, data, source):
-        try:
-            image = Image.open(io.BytesIO(data))
-            if image.width < 40 or image.width * image.height > scan.MAX_PIXELS:
-                return  # catalogues return a tiny placeholder for a missing cover
-            image = image.convert("RGB")
-            image.thumbnail((600, 900))
-            out = io.BytesIO()
-            image.save(out, "JPEG", quality=85)
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-            return
-        store.set_cover(book_id, out.getvalue(), source)
 
     @app.get("/api/books/{book_id}")
     def book(book_id: int):
@@ -253,6 +301,25 @@ def create_app(folder, subnet=None, hosts=(), client_factory=sources.make_client
         if not jpeg:
             raise HTTPException(404)
         return Response(jpeg, media_type="image/jpeg")
+
+    @app.put("/api/books/{book_id}/cover")
+    async def upload_cover(book_id: int, request: Request, revision: int, replace: bool = False,
+                           source: Annotated[Optional[str], Query(max_length=1000)] = None):
+        if source is not None and not valid_cover_source(source):
+            raise HTTPException(422, "Источник должен быть ссылкой HTTP или HTTPS")
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > MAX_PHOTO:
+                raise HTTPException(413)
+            data.extend(chunk)
+        jpeg = await asyncio.to_thread(cover_jpeg, data)
+        if jpeg is None:
+            raise HTTPException(422, "Не удалось открыть обложку")
+        book = await asyncio.to_thread(store.set_cover, book_id, jpeg, source or "manual",
+                                       revision=revision, replace=replace)
+        if book is None:
+            raise HTTPException(404, "Книга не найдена")
+        return book
 
     @app.post("/api/books/{book_id}/copies", status_code=201)
     def add_copy(book_id: int, body: Copy):
