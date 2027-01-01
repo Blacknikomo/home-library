@@ -253,6 +253,8 @@ def test_scanner_files(client):
     assert page.headers["cache-control"] == "no-store"
     wasm = client.get("/static/vendor/zxing-wasm-3.1.9/reader/zxing_reader.wasm")
     assert wasm.headers["content-type"] == "application/wasm" and "immutable" in wasm.headers["cache-control"]
+    for name in ("worker.min.js", "tesseract-core-simd-lstm.wasm.js", "eng.traineddata.gz"):
+        assert client.get("/static/vendor/tesseract-7.0.0/" + name).status_code == 200
     assert client.get("/static/vendor/missing.js").headers["cache-control"] == "no-store"
 
 

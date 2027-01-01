@@ -1,4 +1,5 @@
 import * as scanner from './scanner.js';
+import * as ocr from './ocr.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const dialog = $('#dialog'), filters = $('#filters'), photo = $('#photo');
@@ -233,10 +234,15 @@ photo.addEventListener('change', async () => {
   const mine = ++generation;
   say('Читаю штрихкод…');
   try {
-    const {isbns} = await api('scan', 'POST', file);
+    let {isbns} = await api('scan', 'POST', file);
     if (mine !== generation) return;
     if (!isbns.length) {
-      say('Штрихкод не прочитался. Снимите ближе и без бликов или введите ISBN вручную.', true);
+      say('Штрихкода не видно, читаю цифры…');
+      isbns = await ocr.readPhoto(file).catch(() => []);
+      if (mine !== generation) return;
+    }
+    if (!isbns.length) {
+      say('ISBN не прочитался. Снимите штрихкод или номер ближе и без бликов либо введите его вручную.', true);
     } else if (isbns.length > 1) {
       say();
       open('На фото несколько книг', el('p', {}, 'Какую добавить?'),
@@ -253,14 +259,15 @@ async function scanLive({saved, skip} = {}) {
   const tools = el('div', {className: 'actions'}, el('button', {type: 'button', onclick: () => {
     advance(); dialog.close(); photo.click(); // the close event is late, and the phone needs the camera now
   }}, 'Снять на фото'));
+  const guide = el('div', {className: 'guide', hidden: true});
   say();
-  open('Сканировать ISBN', video, hint, tools);
+  open('Сканировать ISBN', el('div', {className: 'viewfinder'}, video, guide), hint, tools);
   const mine = generation, control = new AbortController();
   let torch;
   stopCamera = () => control.abort();
   try {
     const isbn = await scanner.scan(video, control.signal, {
-      skip,
+      guide, skip,
       onhint: text => { hint.textContent = text; },
       ontorch: set => {
         let on = false;
@@ -272,13 +279,13 @@ async function scanLive({saved, skip} = {}) {
         tools.append(button);
       }});
     if (!isbn || mine !== generation) return;
-    video.hidden = true; torch?.remove();
+    video.parentNode.hidden = true; torch?.remove();
     navigator.vibrate?.(60);
     hint.textContent = `ISBN ${isbn}: ищу в каталогах…`;
     await find(isbn);
   } catch (error) {
     if (mine !== generation) return;
-    video.hidden = true; torch?.remove(); hint.textContent = error.message; hint.classList.add('danger');
+    video.parentNode.hidden = true; torch?.remove(); hint.textContent = error.message; hint.classList.add('danger');
   }
 }
 

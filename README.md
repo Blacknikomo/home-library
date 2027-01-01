@@ -38,7 +38,7 @@ To restore a backup, stop the service (`launchctl bootout gui/$(id -u)/local.hom
 
 ## Scanner
 
-Over HTTPS, or on `localhost`, the page reads the barcode from the live camera. Frames are decoded on the device and only the ISBN is sent. Over plain HTTP browsers block the camera, so the page offers a photo instead.
+Over HTTPS, or on `localhost`, the page reads the barcode from the live camera. If there is no barcode, it reads an ISBN printed as digits inside the frame. Images are processed on the device and only the ISBN is sent. Over plain HTTP browsers block the camera, so the page offers a photo instead: the Mac reads its barcode, and the page reads printed digits.
 
 ## Agents
 
